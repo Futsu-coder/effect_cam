@@ -1,7 +1,7 @@
 """Warp Cam — แอปหน้าต่าง
 
 เปิดแอป = กล้อง "Warp Cam" พร้อมใช้ในทุกแอป (Meet, Zoom, เว็บ ฯลฯ)
-ปิดแอป  = Warp Cam หยุด และปล่อยกล้องจริงคืน
+ปิดแอป  = Warp Cam หยุด และปล่อยกล้องจริงคืน (ระหว่างเปิดอยู่ ถ้าไม่มีโปรแกรมประชุมใช้ ก็ปล่อยกล้องจริงคืนเหมือนกัน)
 
 รัน:  .venv/bin/python app.py      (หรือเปิดจากเมนูแอป "Warp Cam")
 """
@@ -12,6 +12,7 @@ import fcntl
 import os
 import queue
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -34,6 +35,7 @@ import warp_cam as wc  # noqa: E402
 APP_ID = "warp-cam"
 ICON = wc.ROOT / "assets" / "icon.png"
 VCAM_DEVICE = "/dev/video10"
+IDLE_GRACE_SEC = 3.0   # ไม่มีโปรแกรมประชุมใช้ Warp Cam นานเท่านี้ -> ปล่อยกล้องจริงคืน
 SIZE = (1280, 720)
 PREVIEW_W = 960
 
@@ -110,27 +112,64 @@ class Worker(QObject):
         next_try = 0.0
         last_status = 0.0
         last_bg_mtime = st["bg_time"]
+        pw_checked = False
+        last_consumer = 0.0
+        idle_img = wc.placeholder(SIZE, "ready - pick Warp Cam in your meeting app")
+        busy_img = wc.placeholder(SIZE, "real camera is busy in another app")
+        self.pending_bg = False
+
+        def send(img: np.ndarray) -> None:
+            nonlocal pw_checked
+            if vcam is None:
+                return
+            vcam.send(img)
+            if not pw_checked:   # ส่งภาพแรกแล้ว -> ให้ PipeWire เห็น Warp Cam (Zen/Discord)
+                pw_checked = True
+                threading.Timer(1.0, self._ensure_pipewire).start()
+
+        # สองสถานะ: "รอ" = ไม่มีโปรแกรมประชุมเปิด Warp Cam -> ปล่อยกล้องจริงคืน ส่งภาพรอแทน
+        #           "ใช้งาน" = มีโปรแกรมประชุมเปิดอยู่ (หรือกำลังถ่ายพื้นหลัง) -> เปิดกล้องจริง + เอฟเฟกต์
+        # ไม่มีกล้องเสมือน (vcam None) = เปิดกล้องจริงตลอด เป็นพรีวิวอย่างเดียว
         while self.running:
             now = time.monotonic()
-            if not pipe.running:
-                if now >= next_try:
-                    err = pipe.start(0)
-                    st["cam_error"] = err or ""
-                    st["phase"] = "error" if err else "live"
-                    next_try = now + 2
-                    warp.warped, warp.start = False, None
-                if not pipe.running:
-                    self.status.emit(dict(st))
-                    time.sleep(0.3)
-                    self._drain(pipe, bg, live=False)
-                    continue
+            if watcher.users:
+                last_consumer = now
+            want = (vcam is None or bool(watcher.users) or now - last_consumer < IDLE_GRACE_SEC
+                    or self.pending_bg or bg.capturing)
 
+            if want and not pipe.running and now >= next_try:
+                err = pipe.start(0)
+                st["cam_error"] = err or ""
+                next_try = now + 2
+                warp.warped, warp.start = False, None   # เริ่มใช้งานใหม่แบบมองเห็นตัวเสมอ
+                if not err and self.pending_bg:
+                    self.pending_bg = False
+                    bg.request_capture()
+                    self.message.emit(f"ถ่ายพื้นหลังใน {wc.BG_COUNTDOWN_SEC:.0f} วิ — เดินออกจากกล้อง")
+            elif not want and pipe.running:
+                pipe.stop()
+                st["cam_error"] = ""
+
+            if not pipe.running:
+                st["phase"] = "error" if st["cam_error"] else "idle"
+                st["fps"] = 0.0
+                st["users"] = list(watcher.users)
+                st["warped"] = st["animating"] = st["capturing"] = False
+                st["countdown"] = st["gesture"] = None
+                img = busy_img if st["cam_error"] else idle_img
+                send(img)
+                self.frame.emit(self._preview(img, None))
+                self.status.emit(dict(st))
+                self._drain(pipe, bg, live=False, reason=st["phase"])
+                time.sleep(0.2)   # ภาพรอส่ง 5 fps ก็พอ ประหยัด CPU
+                continue
+
+            st["phase"] = "live"
             self._drain(pipe, bg, live=True)
             out = pipe.step()
             if out is None:
                 continue
-            if vcam is not None:
-                vcam.send(out)
+            send(out)
             st["fps"] = fps.tick()
             self.frame.emit(self._preview(out, pipe))
 
@@ -153,7 +192,11 @@ class Worker(QObject):
         if vcam is not None:
             vcam.close()
 
-    def _drain(self, pipe: wc.Pipeline, bg: wc.Background, live: bool) -> None:
+    def _ensure_pipewire(self) -> None:
+        if wc.ensure_pipewire_node(VCAM_DEVICE):
+            self.message.emit("เปิดให้ Zen/Discord เห็น Warp Cam แล้ว (เสียงอาจสะดุดแป๊บเดียว)")
+
+    def _drain(self, pipe: wc.Pipeline, bg: wc.Background, live: bool, reason: str = "") -> None:
         while True:
             try:
                 cmd, arg = self.cmds.get_nowait()
@@ -161,6 +204,11 @@ class Worker(QObject):
                 return
             if cmd == "gestures":
                 pipe.gestures_enabled = arg
+            elif not live and cmd == "bg" and reason == "idle":
+                self.pending_bg = True   # เปิดกล้องจริงชั่วคราวเพื่อถ่ายพื้นหลัง แล้วกลับไปรอเอง
+                self.message.emit("กำลังเปิดกล้องเพื่อถ่ายพื้นหลัง...")
+            elif not live and cmd == "warp" and reason == "idle":
+                self.message.emit("ยังไม่มีโปรแกรมประชุมเปิด Warp Cam — เลือกกล้อง Warp Cam ใน Meet/Discord ก่อน")
             elif not live:
                 self.message.emit("กล้องจริงยังไม่พร้อม")
             elif cmd == "bg":
@@ -168,10 +216,13 @@ class Worker(QObject):
             elif cmd == "warp":
                 pipe.do_warp()
 
-    def _preview(self, out: np.ndarray, pipe: wc.Pipeline) -> QImage:
+    def _preview(self, out: np.ndarray, pipe: wc.Pipeline | None) -> QImage:
         H, W = out.shape[:2]
         h = round(H * PREVIEW_W / W)
         img = cv2.resize(out, (PREVIEW_W, h), interpolation=cv2.INTER_AREA)
+        if pipe is None:   # ภาพรอ: ไม่กลับซ้ายขวา ไม่งั้นตัวหนังสือกลับด้าน
+            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            return QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888).copy()
         if self.debug and pipe.gest is not None:
             g, s = pipe.gest.state, PREVIEW_W / pipe.work[0]
             if g.box:
@@ -311,8 +362,8 @@ class Window(QMainWindow):
         self.toast.setWordWrap(True)
         self.toast.hide()
         sl.addWidget(self.toast)
-        hint = QLabel("เปิดแอปนี้ค้างไว้ แล้วเลือกกล้อง “Warp Cam” ใน Meet / Zoom / เว็บ "
-                      "ถ้าไม่เห็นในรายการ ให้ปิด-เปิดเบราว์เซอร์ใหม่หนึ่งครั้ง")
+        hint = QLabel("เปิด webcam ค้างไว้ แล้วเลือกกล้อง “Warp Cam” ใน Meet / Discord / Zen / Chrome "
+                      "กล้องจริงจะเปิดเองเมื่อมีโปรแกรมใช้ และปิดเองเมื่อเลิกใช้")
         hint.setObjectName("muted")
         hint.setWordWrap(True)
         sl.addWidget(hint)
@@ -360,6 +411,8 @@ class Window(QMainWindow):
             self.set_pill("กำลังโหลด", "#ffd28a", "#3a2a12")
         elif phase == "error":
             self.set_pill("กล้องไม่ว่าง", "#ffb3b3", "#3d1a1d")
+        elif phase == "idle":
+            self.set_pill("พร้อม · รอ", "#b9dcff", "#16283a")
         elif st["vcam"] is True:
             self.set_pill("● LIVE", "#9df2b4", "#173323")
         else:
@@ -369,8 +422,10 @@ class Window(QMainWindow):
         if isinstance(st["vcam"], str):
             banner = "ยังไม่มีกล้องเสมือน /dev/video10 — รัน ./setup_vcam.sh หนึ่งครั้ง (ต้องใช้ sudo)"
         if st["cam_error"]:
-            banner = st["cam_error"] + "\nปิดแอปที่ใช้กล้องจริงอยู่ แล้วแอปนี้จะลองใหม่เอง"
-            self.preview.setText("รอกล้องจริงว่าง...")
+            banner = st["cam_error"] + "\nปิดโปรแกรมที่ใช้กล้องจริงอยู่ แล้ว webcam จะลองใหม่เอง"
+        elif phase == "idle":
+            banner = ("ยังไม่มีโปรแกรมประชุมเปิด Warp Cam จึงปิดกล้องจริงไว้ "
+                      "เลือกกล้อง “Warp Cam” ใน Meet / Discord แล้วกล้องจะเปิดเอง")
         self.banner.setText(banner)
         self.banner.setVisible(bool(banner))
 
@@ -379,7 +434,7 @@ class Window(QMainWindow):
         has_bg = st["bg_time"] is not None
         self.btn_warp.setEnabled(live and has_bg and not st["capturing"] and not st["animating"])
         self.btn_warp.setText("วาร์ปกลับมา  (W)" if st["warped"] else "วาร์ปหายไป  (W)")
-        self.btn_bg.setEnabled(live and not st["capturing"])
+        self.btn_bg.setEnabled((live or phase == "idle") and not st["capturing"])
 
         cd = st["countdown"]
         if cd is not None and cd > 0:

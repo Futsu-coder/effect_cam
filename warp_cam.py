@@ -953,20 +953,28 @@ class ConsumerWatcher(threading.Thread):
             time.sleep(1.0)
 
 
-def ensure_pipewire_node(device: str) -> None:
-    """ถ้า PipeWire ยังไม่รู้จักกล้องเสมือน (สแกนไว้ตอนยังไม่มีภาพ) ให้ WirePlumber สแกนใหม่"""
+def ensure_pipewire_node(device: str) -> bool:
+    """ถ้า PipeWire ยังไม่รู้จักกล้องเสมือน ให้ WirePlumber สแกนใหม่ คืน True ถ้าสั่ง restart
+
+    ต้องเรียกหลังส่งภาพออกกล้องเสมือนแล้ว: v4l2loopback (exclusive_caps=1) จะประกาศตัวเป็นกล้อง
+    ก็ต่อเมื่อมีภาพ ถ้า WirePlumber สแกนตอนยังไม่มีภาพจะข้ามไปและไม่สแกนซ้ำ ทำให้โปรแกรมที่เลือกกล้อง
+    ผ่าน PipeWire (Zen/Firefox, Discord) มองไม่เห็น Warp Cam ส่วน Chrome เปิด /dev/video* ตรงจึงไม่โดน
+    node ที่ได้จะค้างอยู่จนรีบูต จึง restart แค่ครั้งแรกหลังบูต (เสียงสะดุด ~1 วิ)
+    (ลองสร้าง node เองด้วย `pw-cli create-node` แล้ว แต่ดึงภาพจาก node นั้นไม่ได้ จึงใช้วิธีนี้)
+    """
     import json
     import subprocess
     try:
         dump = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5).stdout or "[]")
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return
+        return False
     for o in dump:
         props = (o.get("info") or {}).get("props") or {}
         if props.get("api.v4l2.path") == device and o.get("type", "").endswith("Node"):
-            return
+            return False
     print("PipeWire has no Warp Cam node -> restarting wireplumber", flush=True)
     subprocess.run(["systemctl", "--user", "restart", "wireplumber"], capture_output=True)
+    return True
 
 
 def run_service(args) -> None:
