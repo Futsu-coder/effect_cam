@@ -1,0 +1,5 @@
+# mediapipe 1.4.x ถูก kill ตอนโหลดโมเดลบนเครื่องนี้ — ใช้ 0.10.21 (Python 3.12)
+mediapipe==0.10.21
+opencv-python
+numpy
+pyvirtualcam

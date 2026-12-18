@@ -1,0 +1,446 @@
+"""Warp Cam — แอปหน้าต่าง
+
+เปิดแอป = กล้อง "Warp Cam" พร้อมใช้ในทุกแอป (Meet, Zoom, เว็บ ฯลฯ)
+ปิดแอป  = Warp Cam หยุด และปล่อยกล้องจริงคืน
+
+รัน:  .venv/bin/python app.py      (หรือเปิดจากเมนูแอป "Warp Cam")
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import queue
+import sys
+import time
+from datetime import datetime
+
+import cv2
+
+# opencv-python ตั้งค่า path ปลั๊กอิน Qt ของตัวเองไว้ — ลบออกเพื่อให้ PySide6 ใช้ของตัวเอง (Wayland)
+for _k in ("QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_FONTDIR"):
+    os.environ.pop(_k, None)
+
+import numpy as np  # noqa: E402
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal  # noqa: E402
+from PySide6.QtGui import QFont, QIcon, QImage, QKeySequence, QPixmap, QShortcut  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QProgressBar,
+    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+)
+
+import warp_cam as wc  # noqa: E402
+
+APP_ID = "warp-cam"
+ICON = wc.ROOT / "assets" / "icon.png"
+VCAM_DEVICE = "/dev/video10"
+SIZE = (1280, 720)
+PREVIEW_W = 960
+
+ACCENT = "#8fd3ff"
+STYLE = f"""
+QWidget {{ color: #e6e8ee; font-family: "Noto Sans Thai", "Noto Sans"; font-size: 14px; }}
+QMainWindow, #root {{ background: #14161b; }}
+QLabel, QCheckBox {{ background: transparent; }}
+#side {{ background: #1b1e25; border-left: 1px solid #2a2e38; }}
+#title {{ font-size: 22px; font-weight: 700; color: #ffffff; }}
+#pill {{ border-radius: 11px; padding: 3px 12px; font-weight: 600; }}
+#muted {{ color: #8a90a0; font-size: 12px; }}
+#section {{ color: #8a90a0; font-size: 12px; font-weight: 600; letter-spacing: 1px; }}
+#preview {{ background: #0c0d10; border-radius: 10px; }}
+#countdown {{ background: transparent; color: white; font-size: 120px; font-weight: 800; }}
+#banner {{ background: #3a2a12; color: #ffd28a; border-radius: 8px; padding: 10px; }}
+#toast {{ background: #22324a; color: #cfe6ff; border-radius: 8px; padding: 8px 10px; }}
+QPushButton {{ background: #262a33; border: 1px solid #343a46; border-radius: 9px; padding: 11px; font-size: 15px; }}
+QPushButton:hover {{ background: #2e3340; }}
+QPushButton:disabled {{ color: #5b6070; }}
+QPushButton#primary {{ background: {ACCENT}; color: #0b1a26; border: none; font-weight: 700; }}
+QPushButton#primary:hover {{ background: #b3e2ff; }}
+QPushButton#primary:disabled {{ background: #2b3a46; color: #6d7f8c; }}
+QCheckBox {{ spacing: 10px; padding: 3px 0; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid #4a5060; border-radius: 4px; background: #1f232b; }}
+QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
+QProgressBar {{ background: transparent; border: none; max-height: 6px; }}
+QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
+"""
+
+
+# ---------------------------------------------------------------- worker
+class Worker(QObject):
+    """รันบน QThread: กล้องจริง -> Pipeline -> Warp Cam + ภาพพรีวิว
+
+    UI ส่งคำสั่งผ่านคิว เพื่อให้ Pipeline ถูกใช้จากเธรดเดียวเท่านั้น
+    """
+
+    frame = Signal(QImage)
+    status = Signal(dict)
+    message = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cmds: queue.Queue = queue.Queue()
+        self.running = True
+        self.mirror = True
+        self.debug = False
+
+    def run(self) -> None:
+        st = {"phase": "loading", "fps": 0.0, "vcam": None, "users": [], "cam_error": "",
+              "warped": False, "animating": False, "countdown": None, "capturing": False,
+              "gesture": None, "bg_time": None}
+        self.status.emit(dict(st))
+
+        cv2.setNumThreads(4)
+        models = wc.Models()
+        bg, warp = wc.Background(), wc.Warp()
+        bg.on_message = self.message.emit
+        pipe = wc.Pipeline(models, bg, warp, SIZE)
+        if bg.load(SIZE):
+            st["bg_time"] = wc.BG_FILE.stat().st_mtime
+
+        vcam = None
+        try:
+            vcam = wc.open_vcam(VCAM_DEVICE, SIZE)
+            st["vcam"] = True
+        except SystemExit as e:
+            st["vcam"] = str(e)
+        watcher = wc.ConsumerWatcher(VCAM_DEVICE)
+        watcher.start()
+
+        fps = wc.FpsMeter()
+        next_try = 0.0
+        last_status = 0.0
+        last_bg_mtime = st["bg_time"]
+        while self.running:
+            now = time.monotonic()
+            if not pipe.running:
+                if now >= next_try:
+                    err = pipe.start(0)
+                    st["cam_error"] = err or ""
+                    st["phase"] = "error" if err else "live"
+                    next_try = now + 2
+                    warp.warped, warp.start = False, None
+                if not pipe.running:
+                    self.status.emit(dict(st))
+                    time.sleep(0.3)
+                    self._drain(pipe, bg, live=False)
+                    continue
+
+            self._drain(pipe, bg, live=True)
+            out = pipe.step()
+            if out is None:
+                continue
+            if vcam is not None:
+                vcam.send(out)
+            st["fps"] = fps.tick()
+            self.frame.emit(self._preview(out, pipe))
+
+            if now - last_status > 0.1:
+                last_status = now
+                st["users"] = list(watcher.users)
+                st["warped"], st["animating"] = warp.warped, warp.animating
+                st["capturing"] = bg.capturing
+                st["countdown"] = (bg.countdown_until - now) if bg.countdown_until else None
+                st["gesture"] = (min((now - pipe.gesture_since) / wc.GESTURE_HOLD_SEC, 1.0)
+                                 if pipe.gesture_since else None)
+                if wc.BG_FILE.exists():
+                    m = wc.BG_FILE.stat().st_mtime
+                    if m != last_bg_mtime:
+                        last_bg_mtime = m
+                    st["bg_time"] = m
+                self.status.emit(dict(st))
+
+        pipe.close()
+        if vcam is not None:
+            vcam.close()
+
+    def _drain(self, pipe: wc.Pipeline, bg: wc.Background, live: bool) -> None:
+        while True:
+            try:
+                cmd, arg = self.cmds.get_nowait()
+            except queue.Empty:
+                return
+            if cmd == "gestures":
+                pipe.gestures_enabled = arg
+            elif not live:
+                self.message.emit("กล้องจริงยังไม่พร้อม")
+            elif cmd == "bg":
+                bg.request_capture()
+            elif cmd == "warp":
+                pipe.do_warp()
+
+    def _preview(self, out: np.ndarray, pipe: wc.Pipeline) -> QImage:
+        H, W = out.shape[:2]
+        h = round(H * PREVIEW_W / W)
+        img = cv2.resize(out, (PREVIEW_W, h), interpolation=cv2.INTER_AREA)
+        if self.debug and pipe.gest is not None:
+            g, s = pipe.gest.state, PREVIEW_W / pipe.work[0]
+            if g.box:
+                x0, y0, x1, y1 = (int(v * s) for v in g.box)
+                cv2.rectangle(img, (x0, y0), (x1, y1), (0, 255, 255), 2)
+            for x, y in g.tips:
+                cv2.circle(img, (int(x * PREVIEW_W), int(y * h)), 5, (0, 255, 0), -1)
+        if self.mirror:
+            img = cv2.flip(img, 1)
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        return QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888).copy()
+
+
+# ---------------------------------------------------------------- UI
+class Preview(QLabel):
+    """ภาพพรีวิวแบบรักษาสัดส่วน + ตัวเลขนับถอยหลัง + แถบค้างท่า ซ้อนด้านบน"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("preview")
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumSize(320, 180)
+        self.setText("กำลังเปิดกล้อง...")
+        self._img: QImage | None = None
+        self.countdown = QLabel(self)
+        self.countdown.setObjectName("countdown")
+        self.countdown.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.countdown.hide()
+        self.hold = QProgressBar(self)
+        self.hold.setRange(0, 100)
+        self.hold.setTextVisible(False)
+        self.hold.hide()
+
+    def set_image(self, img: QImage) -> None:
+        self._img = img
+        self._render()
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        self.countdown.setGeometry(0, 0, self.width(), self.height())
+        self.hold.setGeometry(24, self.height() - 22, self.width() - 48, 6)
+        self._render()
+        super().resizeEvent(e)
+
+    def _render(self) -> None:
+        if self._img is not None:
+            self.setPixmap(QPixmap.fromImage(self._img).scaled(
+                self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
+class Window(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Warp Cam")
+        if ICON.exists():
+            self.setWindowIcon(QIcon(str(ICON)))
+        self.resize(1320, 680)
+
+        self.preview = Preview()
+
+        # ---- sidebar
+        side = QFrame()
+        side.setObjectName("side")
+        side.setFixedWidth(290)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(18, 18, 18, 18)
+        sl.setSpacing(10)
+
+        title = QLabel("Warp Cam")
+        title.setObjectName("title")
+        self.pill = QLabel()
+        self.pill.setObjectName("pill")
+        head = QHBoxLayout()
+        head.addWidget(title)
+        head.addStretch()
+        head.addWidget(self.pill)
+        sl.addLayout(head)
+        self.fps = QLabel("")
+        self.fps.setObjectName("muted")
+        sl.addWidget(self.fps)
+
+        self.banner = QLabel()
+        self.banner.setObjectName("banner")
+        self.banner.setWordWrap(True)
+        self.banner.hide()
+        sl.addWidget(self.banner)
+
+        sl.addSpacing(6)
+        self.btn_warp = QPushButton("วาร์ปหายไป  (W)")
+        self.btn_warp.setObjectName("primary")
+        self.btn_warp.clicked.connect(lambda: self.worker.cmds.put(("warp", None)))
+        sl.addWidget(self.btn_warp)
+        self.btn_bg = QPushButton("ถ่ายพื้นหลังใหม่  (B)")
+        self.btn_bg.clicked.connect(lambda: self.worker.cmds.put(("bg", None)))
+        sl.addWidget(self.btn_bg)
+
+        sl.addSpacing(8)
+        lab = QLabel("พื้นหลัง")
+        lab.setObjectName("section")
+        sl.addWidget(lab)
+        self.bg_thumb = QLabel()
+        self.bg_thumb.setFixedHeight(158)
+        self.bg_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.bg_thumb.setStyleSheet("background:#0c0d10; border-radius:8px;")
+        sl.addWidget(self.bg_thumb)
+        self.bg_caption = QLabel("ยังไม่มีพื้นหลัง — กด ถ่ายพื้นหลังใหม่")
+        self.bg_caption.setObjectName("muted")
+        sl.addWidget(self.bg_caption)
+        self._bg_shown = None
+
+        sl.addSpacing(8)
+        lab = QLabel("ตั้งค่า")
+        lab.setObjectName("section")
+        sl.addWidget(lab)
+        self.cb_gesture = QCheckBox("ใช้ท่าแตะหน้าผากเพื่อวาร์ป")
+        self.cb_gesture.setChecked(True)
+        self.cb_gesture.toggled.connect(lambda v: self.worker.cmds.put(("gestures", v)))
+        self.cb_mirror = QCheckBox("กลับซ้าย-ขวาในพรีวิว")
+        self.cb_mirror.setChecked(True)
+        self.cb_mirror.toggled.connect(lambda v: setattr(self.worker, "mirror", v))
+        self.cb_debug = QCheckBox("แสดงจุดตรวจจับ (debug)")
+        self.cb_debug.toggled.connect(lambda v: setattr(self.worker, "debug", v))
+        for cb in (self.cb_gesture, self.cb_mirror, self.cb_debug):
+            sl.addWidget(cb)
+
+        sl.addSpacing(8)
+        lab = QLabel("แอปที่เปิด Warp Cam อยู่")
+        lab.setObjectName("section")
+        sl.addWidget(lab)
+        self.users = QLabel("—")
+        self.users.setWordWrap(True)
+        sl.addWidget(self.users)
+
+        sl.addStretch()
+        self.toast = QLabel()
+        self.toast.setObjectName("toast")
+        self.toast.setWordWrap(True)
+        self.toast.hide()
+        sl.addWidget(self.toast)
+        hint = QLabel("เปิดแอปนี้ค้างไว้ แล้วเลือกกล้อง “Warp Cam” ใน Meet / Zoom / เว็บ "
+                      "ถ้าไม่เห็นในรายการ ให้ปิด-เปิดเบราว์เซอร์ใหม่หนึ่งครั้ง")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        sl.addWidget(hint)
+
+        # ---- layout
+        root = QWidget()
+        root.setObjectName("root")
+        rl = QHBoxLayout(root)
+        rl.setContentsMargins(16, 16, 0, 16)
+        rl.setSpacing(16)
+        rl.addWidget(self.preview, 1)
+        rl.addWidget(side)
+        self.setCentralWidget(root)
+
+        for key, fn in (("W", lambda: self.worker.cmds.put(("warp", None))),
+                        ("B", lambda: self.worker.cmds.put(("bg", None))),
+                        ("D", self.cb_debug.toggle), ("M", self.cb_mirror.toggle)):
+            QShortcut(QKeySequence(key), self, activated=fn)
+
+        self._toast_timer = QTimer(self, singleShot=True, timeout=self.toast.hide)
+
+        # ---- worker thread
+        self.thread = QThread()
+        self.worker = Worker()
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.frame.connect(self.preview.set_image)
+        self.worker.status.connect(self.on_status)
+        self.worker.message.connect(self.show_toast)
+        self.thread.start()
+
+    # ---- slots
+    def show_toast(self, text: str) -> None:
+        self.toast.setText(text)
+        self.toast.show()
+        self._toast_timer.start(4000)
+
+    def set_pill(self, text: str, fg: str, bgc: str) -> None:
+        self.pill.setText(text)
+        self.pill.setStyleSheet(f"color:{fg}; background:{bgc};")
+
+    def on_status(self, st: dict) -> None:
+        phase = st["phase"]
+        if phase == "loading":
+            self.set_pill("กำลังโหลด", "#ffd28a", "#3a2a12")
+        elif phase == "error":
+            self.set_pill("กล้องไม่ว่าง", "#ffb3b3", "#3d1a1d")
+        elif st["vcam"] is True:
+            self.set_pill("● LIVE", "#9df2b4", "#173323")
+        else:
+            self.set_pill("พรีวิวเท่านั้น", "#ffd28a", "#3a2a12")
+
+        banner = ""
+        if isinstance(st["vcam"], str):
+            banner = "ยังไม่มีกล้องเสมือน /dev/video10 — รัน ./setup_vcam.sh หนึ่งครั้ง (ต้องใช้ sudo)"
+        if st["cam_error"]:
+            banner = st["cam_error"] + "\nปิดแอปที่ใช้กล้องจริงอยู่ แล้วแอปนี้จะลองใหม่เอง"
+            self.preview.setText("รอกล้องจริงว่าง...")
+        self.banner.setText(banner)
+        self.banner.setVisible(bool(banner))
+
+        self.fps.setText(f"{st['fps']:.0f} fps" if phase == "live" else "")
+        live = phase == "live"
+        has_bg = st["bg_time"] is not None
+        self.btn_warp.setEnabled(live and has_bg and not st["capturing"] and not st["animating"])
+        self.btn_warp.setText("วาร์ปกลับมา  (W)" if st["warped"] else "วาร์ปหายไป  (W)")
+        self.btn_bg.setEnabled(live and not st["capturing"])
+
+        cd = st["countdown"]
+        if cd is not None and cd > 0:
+            self.preview.countdown.setText(str(int(cd) + 1))
+            self.preview.countdown.show()
+        elif st["capturing"]:
+            self.preview.countdown.setText("📸")
+            self.preview.countdown.show()
+        else:
+            self.preview.countdown.hide()
+        g = st["gesture"]
+        self.preview.hold.setVisible(g is not None)
+        if g is not None:
+            self.preview.hold.setValue(int(g * 100))
+
+        self.users.setText("\n".join(st["users"]) if st["users"] else "ยังไม่มี")
+
+        if has_bg and st["bg_time"] != self._bg_shown:
+            self._bg_shown = st["bg_time"]
+            pm = QPixmap(str(wc.BG_FILE))
+            if not pm.isNull():
+                self.bg_thumb.setPixmap(pm.scaled(self.bg_thumb.width() or 250, 158,
+                                                  Qt.AspectRatioMode.KeepAspectRatio,
+                                                  Qt.TransformationMode.SmoothTransformation))
+                when = datetime.fromtimestamp(st["bg_time"]).strftime("%d/%m %H:%M")
+                self.bg_caption.setText(f"บันทึกเมื่อ {when}")
+
+    def closeEvent(self, e) -> None:  # noqa: N802
+        self.worker.running = False
+        self.thread.quit()
+        self.thread.wait(3000)
+        super().closeEvent(e)
+
+
+def single_instance():
+    """กันเปิดซ้อน 2 หน้าต่าง (กล้องจริง/กล้องเสมือนใช้ได้ทีละตัว)"""
+    wc.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    f = open(wc.DATA_DIR / "app.lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return f
+
+
+def main() -> None:
+    QApplication.setDesktopFileName(APP_ID)   # Wayland app_id ให้ตรงกับไฟล์ .desktop
+    app = QApplication(sys.argv)
+    app.setApplicationName("Warp Cam")
+    app.setStyleSheet(STYLE)
+    app.setFont(QFont("Noto Sans Thai", 10))
+    lock = single_instance()
+    if lock is None:
+        w = QLabel("Warp Cam เปิดอยู่แล้วในอีกหน้าต่าง")
+        w.setMargin(30)
+        w.show()
+        sys.exit(app.exec())
+    win = Window()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
