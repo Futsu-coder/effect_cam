@@ -3,3 +3,4 @@ mediapipe==0.10.21
 opencv-python
 numpy
 pyvirtualcam
+PySide6-Essentials
