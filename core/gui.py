@@ -1,14 +1,13 @@
-"""Warp Cam — แอปหน้าต่าง
+"""หน้าต่าง webcam (PySide6) ใช้ร่วมกันทุก OS — ตัวรันของแต่ละ OS เรียก main(backend)
 
-เปิดแอป = กล้อง "Warp Cam" พร้อมใช้ในทุกแอป (Meet, Zoom, เว็บ ฯลฯ)
-ปิดแอป  = Warp Cam หยุด และปล่อยกล้องจริงคืน (ระหว่างเปิดอยู่ ถ้าไม่มีโปรแกรมประชุมใช้ ก็ปล่อยกล้องจริงคืนเหมือนกัน)
-
-รัน:  .venv/bin/python app.py      (หรือเปิดจากเมนูแอป "Warp Cam")
+เปิด webcam = กล้องเสมือนพร้อมใช้ในโปรแกรมประชุม (Meet, Discord, Zoom ฯลฯ)
+ปิด webcam  = กล้องเสมือนหยุด และปล่อยกล้องจริงคืน
+OS ที่ตรวจได้ว่ามีโปรแกรมประชุมใช้อยู่ไหม (Linux) จะปล่อยกล้องจริงคืนระหว่างไม่มีใครใช้ด้วย
 """
 
 from __future__ import annotations
 
-import fcntl
+import argparse
 import os
 import queue
 import sys
@@ -23,25 +22,26 @@ for _k in ("QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_FONTDIR"):
     os.environ.pop(_k, None)
 
 import numpy as np  # noqa: E402
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal  # noqa: E402
+from PySide6.QtCore import QLockFile, QObject, Qt, QThread, QTimer, Signal  # noqa: E402
 from PySide6.QtGui import QFont, QIcon, QImage, QKeySequence, QPixmap, QShortcut  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QProgressBar,
     QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-import warp_cam as wc  # noqa: E402
+import core.pipeline as wc  # noqa: E402
+from core.backend import Backend, VcamError  # noqa: E402
+from effects.warp import Warp  # noqa: E402
 
 APP_ID = "warp-cam"
 ICON = wc.ROOT / "assets" / "icon.png"
-VCAM_DEVICE = "/dev/video10"
 IDLE_GRACE_SEC = 3.0   # ไม่มีโปรแกรมประชุมใช้ Warp Cam นานเท่านี้ -> ปล่อยกล้องจริงคืน
 SIZE = (1280, 720)
 PREVIEW_W = 960
 
 ACCENT = "#8fd3ff"
 STYLE = f"""
-QWidget {{ color: #e6e8ee; font-family: "Noto Sans Thai", "Noto Sans"; font-size: 14px; }}
+QWidget {{ color: #e6e8ee; font-family: "Noto Sans Thai", "Leelawadee UI", "Thonburi", "Noto Sans", sans-serif; font-size: 14px; }}
 QMainWindow, #root {{ background: #14161b; }}
 QLabel, QCheckBox {{ background: transparent; }}
 #side {{ background: #1b1e25; border-left: 1px solid #2a2e38; }}
@@ -78,8 +78,9 @@ class Worker(QObject):
     status = Signal(dict)
     message = Signal(str)
 
-    def __init__(self) -> None:
+    def __init__(self, backend: Backend, camera) -> None:
         super().__init__()
+        self.backend, self.camera = backend, camera
         self.cmds: queue.Queue = queue.Queue()
         self.running = True
         self.mirror = True
@@ -93,20 +94,19 @@ class Worker(QObject):
 
         cv2.setNumThreads(4)
         models = wc.Models()
-        bg, warp = wc.Background(), wc.Warp()
+        bg, warp = wc.Background(), Warp()
         bg.on_message = self.message.emit
-        pipe = wc.Pipeline(models, bg, warp, SIZE)
+        pipe = wc.Pipeline(models, bg, warp, SIZE, self.backend)
         if bg.load(SIZE):
             st["bg_time"] = wc.BG_FILE.stat().st_mtime
 
         vcam = None
         try:
-            vcam = wc.open_vcam(VCAM_DEVICE, SIZE)
+            vcam = self.backend.open_vcam(SIZE)
             st["vcam"] = True
-        except SystemExit as e:
+        except VcamError as e:
             st["vcam"] = str(e)
-        watcher = wc.ConsumerWatcher(VCAM_DEVICE)
-        watcher.start()
+        watcher = self.backend.make_watcher()   # None = OS นี้ตรวจไม่ได้ว่าใครใช้ -> เปิดกล้องจริงตลอด
 
         fps = wc.FpsMeter()
         next_try = 0.0
@@ -114,7 +114,7 @@ class Worker(QObject):
         last_bg_mtime = st["bg_time"]
         pw_checked = False
         last_consumer = 0.0
-        idle_img = wc.placeholder(SIZE, "ready - pick Warp Cam in your meeting app")
+        idle_img = wc.placeholder(SIZE, f"ready - pick {self.backend.vcam_name} in your meeting app")
         busy_img = wc.placeholder(SIZE, "real camera is busy in another app")
         self.pending_bg = False
 
@@ -125,20 +125,21 @@ class Worker(QObject):
             vcam.send(img)
             if not pw_checked:   # ส่งภาพแรกแล้ว -> ให้ PipeWire เห็น Warp Cam (Zen/Discord)
                 pw_checked = True
-                threading.Timer(1.0, self._ensure_pipewire).start()
+                threading.Timer(1.0, self._after_first_frame).start()
 
         # สองสถานะ: "รอ" = ไม่มีโปรแกรมประชุมเปิด Warp Cam -> ปล่อยกล้องจริงคืน ส่งภาพรอแทน
         #           "ใช้งาน" = มีโปรแกรมประชุมเปิดอยู่ (หรือกำลังถ่ายพื้นหลัง) -> เปิดกล้องจริง + เอฟเฟกต์
-        # ไม่มีกล้องเสมือน (vcam None) = เปิดกล้องจริงตลอด เป็นพรีวิวอย่างเดียว
+        # ไม่มีกล้องเสมือน (vcam None) หรือ OS ตรวจไม่ได้ (watcher None) = เปิดกล้องจริงตลอด
         while self.running:
             now = time.monotonic()
-            if watcher.users:
+            users = watcher.users if watcher is not None else None
+            if users:
                 last_consumer = now
-            want = (vcam is None or bool(watcher.users) or now - last_consumer < IDLE_GRACE_SEC
+            want = (vcam is None or watcher is None or bool(users) or now - last_consumer < IDLE_GRACE_SEC
                     or self.pending_bg or bg.capturing)
 
             if want and not pipe.running and now >= next_try:
-                err = pipe.start(0)
+                err = pipe.start(self.camera)
                 st["cam_error"] = err or ""
                 next_try = now + 2
                 warp.warped, warp.start = False, None   # เริ่มใช้งานใหม่แบบมองเห็นตัวเสมอ
@@ -153,7 +154,7 @@ class Worker(QObject):
             if not pipe.running:
                 st["phase"] = "error" if st["cam_error"] else "idle"
                 st["fps"] = 0.0
-                st["users"] = list(watcher.users)
+                st["users"] = users
                 st["warped"] = st["animating"] = st["capturing"] = False
                 st["countdown"] = st["gesture"] = None
                 img = busy_img if st["cam_error"] else idle_img
@@ -175,7 +176,7 @@ class Worker(QObject):
 
             if now - last_status > 0.1:
                 last_status = now
-                st["users"] = list(watcher.users)
+                st["users"] = users
                 st["warped"], st["animating"] = warp.warped, warp.animating
                 st["capturing"] = bg.capturing
                 st["countdown"] = (bg.countdown_until - now) if bg.countdown_until else None
@@ -192,9 +193,10 @@ class Worker(QObject):
         if vcam is not None:
             vcam.close()
 
-    def _ensure_pipewire(self) -> None:
-        if wc.ensure_pipewire_node(VCAM_DEVICE):
-            self.message.emit("เปิดให้ Zen/Discord เห็น Warp Cam แล้ว (เสียงอาจสะดุดแป๊บเดียว)")
+    def _after_first_frame(self) -> None:
+        msg = self.backend.after_first_frame()   # Linux: ให้ PipeWire เห็น Warp Cam (Zen/Discord)
+        if msg:
+            self.message.emit(msg)
 
     def _drain(self, pipe: wc.Pipeline, bg: wc.Background, live: bool, reason: str = "") -> None:
         while True:
@@ -208,7 +210,8 @@ class Worker(QObject):
                 self.pending_bg = True   # เปิดกล้องจริงชั่วคราวเพื่อถ่ายพื้นหลัง แล้วกลับไปรอเอง
                 self.message.emit("กำลังเปิดกล้องเพื่อถ่ายพื้นหลัง...")
             elif not live and cmd == "warp" and reason == "idle":
-                self.message.emit("ยังไม่มีโปรแกรมประชุมเปิด Warp Cam — เลือกกล้อง Warp Cam ใน Meet/Discord ก่อน")
+                self.message.emit(f"ยังไม่มีโปรแกรมประชุมเปิด {self.backend.vcam_name} — "
+                                  f"เลือกกล้อง {self.backend.vcam_name} ใน Meet/Discord ก่อน")
             elif not live:
                 self.message.emit("กล้องจริงยังไม่พร้อม")
             elif cmd == "bg":
@@ -274,8 +277,10 @@ class Preview(QLabel):
 
 
 class Window(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, backend: Backend, camera=0) -> None:
         super().__init__()
+        self.backend = backend
+        name = backend.vcam_name
         self.setWindowTitle("Warp Cam")
         if ICON.exists():
             self.setWindowIcon(QIcon(str(ICON)))
@@ -349,7 +354,7 @@ class Window(QMainWindow):
             sl.addWidget(cb)
 
         sl.addSpacing(8)
-        lab = QLabel("แอปที่เปิด Warp Cam อยู่")
+        lab = QLabel(f"โปรแกรมที่เปิด {name} อยู่")
         lab.setObjectName("section")
         sl.addWidget(lab)
         self.users = QLabel("—")
@@ -362,8 +367,7 @@ class Window(QMainWindow):
         self.toast.setWordWrap(True)
         self.toast.hide()
         sl.addWidget(self.toast)
-        hint = QLabel("เปิด webcam ค้างไว้ แล้วเลือกกล้อง “Warp Cam” ใน Meet / Discord / Zen / Chrome "
-                      "กล้องจริงจะเปิดเองเมื่อมีโปรแกรมใช้ และปิดเองเมื่อเลิกใช้")
+        hint = QLabel(f"เปิด webcam ค้างไว้ แล้วเลือกกล้อง “{name}” ในโปรแกรมประชุม (Meet / Discord / Zoom ฯลฯ)")
         hint.setObjectName("muted")
         hint.setWordWrap(True)
         sl.addWidget(hint)
@@ -387,7 +391,7 @@ class Window(QMainWindow):
 
         # ---- worker thread
         self.thread = QThread()
-        self.worker = Worker()
+        self.worker = Worker(backend, camera)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.frame.connect(self.preview.set_image)
@@ -420,12 +424,12 @@ class Window(QMainWindow):
 
         banner = ""
         if isinstance(st["vcam"], str):
-            banner = "ยังไม่มีกล้องเสมือน /dev/video10 — รัน ./setup_vcam.sh หนึ่งครั้ง (ต้องใช้ sudo)"
+            banner = st["vcam"]
         if st["cam_error"]:
             banner = st["cam_error"] + "\nปิดโปรแกรมที่ใช้กล้องจริงอยู่ แล้ว webcam จะลองใหม่เอง"
         elif phase == "idle":
-            banner = ("ยังไม่มีโปรแกรมประชุมเปิด Warp Cam จึงปิดกล้องจริงไว้ "
-                      "เลือกกล้อง “Warp Cam” ใน Meet / Discord แล้วกล้องจะเปิดเอง")
+            banner = (f"ยังไม่มีโปรแกรมประชุมเปิด {self.backend.vcam_name} จึงปิดกล้องจริงไว้ "
+                      f"เลือกกล้อง “{self.backend.vcam_name}” ใน Meet / Discord แล้วกล้องจะเปิดเอง")
         self.banner.setText(banner)
         self.banner.setVisible(bool(banner))
 
@@ -450,7 +454,10 @@ class Window(QMainWindow):
         if g is not None:
             self.preview.hold.setValue(int(g * 100))
 
-        self.users.setText("\n".join(st["users"]) if st["users"] else "ยังไม่มี")
+        if st["users"] is None:
+            self.users.setText(f"(ตรวจไม่ได้บน {self.backend.os_name})")
+        else:
+            self.users.setText("\n".join(st["users"]) if st["users"] else "ยังไม่มี")
 
         if has_bg and st["bg_time"] != self._bg_shown:
             self._bg_shown = st["bg_time"]
@@ -469,20 +476,28 @@ class Window(QMainWindow):
         super().closeEvent(e)
 
 
-def single_instance():
-    """กันเปิดซ้อน 2 หน้าต่าง (กล้องจริง/กล้องเสมือนใช้ได้ทีละตัว)"""
+def single_instance() -> QLockFile | None:
+    """กันเปิดซ้อน 2 หน้าต่าง (กล้องจริง/กล้องเสมือนใช้ได้ทีละตัว) ใช้ได้ทุก OS"""
     wc.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    f = open(wc.DATA_DIR / "app.lock", "w")
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return None
-    return f
+    lock = QLockFile(str(wc.DATA_DIR / "app.lock"))
+    lock.setStaleLockTime(0)   # ไม่ถือว่า lock เก่าตามเวลา (ถ้า process เจ้าของตายไปแล้ว Qt ปลดให้เอง)
+    if lock.tryLock(0):
+        return lock
+    ok, *_ = lock.getLockInfo()
+    if not ok:   # ไฟล์ lock ว่าง/อ่านไม่ออก (เช่น ไฟล์จากเวอร์ชันเก่าที่ใช้ fcntl) -> ไม่มีเจ้าของจริง
+        lock.removeStaleLockFile()
+        if lock.tryLock(0):
+            return lock
+    return None
 
 
-def main() -> None:
+def main(backend: Backend) -> None:
+    """เรียกจาก linux/run.py, windows/run.py, mac/run.py"""
+    ap = argparse.ArgumentParser(description=f"Warp Cam webcam ({backend.os_name})")
+    ap.add_argument("--camera", default="0", help="เลข index ของกล้องจริง (default 0) ถ้าเปิดผิดตัวให้ลอง 1, 2")
+    args, qt_args = ap.parse_known_args()
     QApplication.setDesktopFileName(APP_ID)   # Wayland app_id ให้ตรงกับไฟล์ .desktop
-    app = QApplication(sys.argv)
+    app = QApplication(sys.argv[:1] + qt_args)
     app.setApplicationName("Warp Cam")
     app.setStyleSheet(STYLE)
     app.setFont(QFont("Noto Sans Thai", 10))
@@ -492,10 +507,7 @@ def main() -> None:
         w.setMargin(30)
         w.show()
         sys.exit(app.exec())
-    win = Window()
+    win = Window(backend, wc.camera_src(args.camera))
     win.show()
     sys.exit(app.exec())
 
-
-if __name__ == "__main__":
-    main()

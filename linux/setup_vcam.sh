@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ติดตั้งและตั้งค่ากล้องเสมือน "Warp Cam" (/dev/video10) ด้วย v4l2loopback
-# รัน: ./setup_vcam.sh   (จะถามรหัส sudo)
+# รัน: ./linux/setup_vcam.sh   (จะถามรหัส sudo)
 set -euo pipefail
 
 DEVICE_NR=10
@@ -21,7 +21,7 @@ sudo modprobe v4l2loopback
 
 if [[ -e /dev/video${DEVICE_NR} ]]; then
   echo "เสร็จแล้ว: /dev/video${DEVICE_NR} ($(cat /sys/class/video4linux/video${DEVICE_NR}/name))"
-  echo "รันต่อด้วย: .venv/bin/python warp_cam.py --vcam"
+  echo "รันต่อด้วย: .venv/bin/python linux/run.py"
 else
   echo "ไม่พบ /dev/video${DEVICE_NR} — ดู: sudo dmesg | tail" >&2
   exit 1

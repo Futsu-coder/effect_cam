@@ -9,7 +9,7 @@
     M                   กลับซ้าย-ขวา (mirror) เฉพาะในหน้าต่างนี้
     Q / Esc             ปิดหน้าต่าง (service ยังรันต่อ)
 
-รัน:  .venv/bin/python viewer.py
+รัน:  .venv/bin/python linux/viewer.py
 """
 
 from __future__ import annotations

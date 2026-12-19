@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # เพิ่ม "Warp Cam" ในเมนูแอป (Super+Space ใน Omarchy)
-#   ./install_app.sh            ติดตั้ง
-#   ./install_app.sh uninstall  เอาออก
+#   ./linux/install_app.sh            ติดตั้ง
+#   ./linux/install_app.sh uninstall  เอาออก
 set -euo pipefail
 
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # โฟลเดอร์โปรเจกต์ (สคริปต์นี้อยู่ใน linux/)
 DESKTOP="$HOME/.local/share/applications/warp-cam.desktop"
 
 if [[ "${1:-}" == "uninstall" ]]; then
@@ -19,7 +19,7 @@ cat > "$DESKTOP" <<EOF
 Type=Application
 Name=Warp Cam
 Comment=Virtual camera with Dragon Ball style warp effect
-Exec="$DIR/.venv/bin/python" "$DIR/app.py"
+Exec="$DIR/.venv/bin/python" "$DIR/linux/run.py"
 Path=$DIR
 Icon=$DIR/assets/icon.png
 Terminal=false

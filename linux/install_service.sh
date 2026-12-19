@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ติดตั้ง Warp Cam เป็น systemd user service — เปิดเองทุกครั้งที่ login เหมือนกล้องจริง
-#   ./install_service.sh            ติดตั้ง + เริ่มทันที
-#   ./install_service.sh uninstall  เอาออก
+#   ./linux/install_service.sh            ติดตั้ง + เริ่มทันที
+#   ./linux/install_service.sh uninstall  เอาออก
 set -euo pipefail
 
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # โฟลเดอร์โปรเจกต์ (สคริปต์นี้อยู่ใน linux/)
 UNIT="$HOME/.config/systemd/user/warp-cam.service"
 
 if [[ "${1:-}" == "uninstall" ]]; then
@@ -15,7 +15,7 @@ if [[ "${1:-}" == "uninstall" ]]; then
   exit 0
 fi
 
-[[ -e /dev/video10 ]] || { echo "ยังไม่มี /dev/video10 — รัน ./setup_vcam.sh ก่อน" >&2; exit 1; }
+[[ -e /dev/video10 ]] || { echo "ยังไม่มี /dev/video10 — รัน ./linux/setup_vcam.sh ก่อน" >&2; exit 1; }
 [[ -x "$DIR/.venv/bin/python" ]] || { echo "ไม่พบ $DIR/.venv" >&2; exit 1; }
 
 mkdir -p "$(dirname "$UNIT")"
@@ -29,7 +29,7 @@ StartLimitIntervalSec=0
 
 [Service]
 WorkingDirectory=$DIR
-ExecStart="$DIR/.venv/bin/python" "$DIR/warp_cam.py" --service
+ExecStart="$DIR/.venv/bin/python" "$DIR/linux/service.py"
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=5
