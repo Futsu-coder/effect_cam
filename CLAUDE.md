@@ -38,13 +38,13 @@
 | ไฟล์ | หน้าที่ |
 |---|---|
 | `core/pipeline.py` | เธรดกล้อง / แยกคนออกจากฉาก / ตรวจท่าทาง / พื้นหลัง / `Pipeline` (รับ warp + backend เข้ามา), `DATA_DIR` ตาม OS |
-| `core/gui.py` | หน้าต่าง webcam (PySide6) `main(backend)`; Worker สลับสถานะรอ/ใช้งานตาม `backend.make_watcher()` (None = เปิดกล้องจริงตลอด); กันเปิดซ้ำด้วย `QLockFile` |
+| `core/gui.py` | หน้าต่าง webcam (PySide6) `main(backend)`; Worker สลับสถานะรอ/ใช้งานตาม `backend.make_watcher()` (None = เปิดกล้องจริงตลอด); เปิดกล้องเสมือนไม่ได้จะลองใหม่ทุก `VCAM_RETRY_SEC` (3 วิ); กันเปิดซ้ำด้วย `QLockFile` |
 | `core/backend.py` | `Backend` (ค่ากลาง), `VcamError`, `open_obs_vcam()` (pyvirtualcam backend="obs" ใช้ร่วม Windows/Mac), `load_backend()` |
 | `core/bench.py` | วัด fps (S1–S3): `--headless`, `--bench`, `--auto-warp`, `--vcam` |
 | `effects/warp.py` | เอฟเฟกต์วาร์ป (`Warp`) |
 | `linux/backend.py` | `LinuxBackend`: V4L2+MJPG, v4l2loopback `/dev/video10`, `ConsumerWatcher` (/proc), `ensure_pipewire_node()`, `notify()` |
 | `linux/run.py`, `windows/run.py`, `mac/run.py` | ตัวรัน webcam ของแต่ละ OS |
-| `windows/backend.py`, `mac/backend.py` | MSMF / AVFoundation + กล้องเสมือนของ OBS (ชื่อในโปรแกรมประชุม: "OBS Virtual Camera") **ยังไม่ได้ทดสอบบนเครื่องจริง** |
+| `windows/backend.py`, `mac/backend.py` | MSMF / AVFoundation + กล้องเสมือนของ OBS (ชื่อในโปรแกรมประชุม: "OBS Virtual Camera") Windows ทดสอบบนเครื่องจริงแล้ว (2026-12-19, Win 11 + OBS 33.0.3) **Mac ยังไม่ได้ทดสอบ** |
 | `linux/service.py` | โหมด systemd service (ไม่มีหน้าต่าง) |
 | `linux/viewer.py` | หน้าต่างดูภาพจาก `/dev/video10` คู่กับ service (ไม่แตะกล้องจริง) สั่งงานผ่านสัญญาณ USR1/USR2 |
 | `linux/setup_vcam.sh` | ติดตั้ง v4l2loopback (ใช้ `pacman` จึงได้แค่ Arch) สร้าง `/dev/video10` ชื่อ "Warp Cam", `exclusive_caps=1` |
@@ -53,6 +53,10 @@
 
 ### ข้อจำกัดเชิงเทคนิคตอนนี้
 - Windows/Mac: ตรวจไม่ได้ว่าโปรแกรมประชุมใช้กล้องอยู่ไหม จึงเปิดกล้องจริงค้างตลอดที่ webcam เปิด และต้องมี OBS ติดตั้งไว้
+- Windows: OBS Virtual Camera ใช้ได้ทีละโปรแกรม ถ้า webcam ใช้อยู่ ปุ่ม Start Virtual Camera ใน OBS จะขึ้น "Failed to start virtual camera" (ปกติ ไม่ต้องกด); ถ้าไม่มีใครส่งภาพ โปรแกรมประชุมจะเห็นภาพโลโก้ OBS แทน
+- Windows: กล้องเสมือนของ OBS ลงทะเบียนแบบ DirectShow (OpenCV `CAP_DSHOW` เห็นเป็นกล้อง index 1 บนเครื่องผู้พัฒนา, `CAP_MSMF` ไม่เห็น) แอป Camera ของ Windows อาจไม่เห็น
+- Windows: `time.monotonic()` ละเอียดแค่ ~16ms ค่า gap/proc ใน `core/bench.py` จึงหยาบ (ออกมาเป็น 0/16/31ms) ควรเปลี่ยนไปใช้ `time.perf_counter()` ก่อนวัด S2 จริง
+- Windows: รันครั้งแรกช้ามาก (Python คอมไพล์ mediapipe/matplotlib บนไดรฟ์ภายนอก) ดูเหมือนค้าง อย่ากด Ctrl+C
 - Linux: ใช้ systemd, สคริปต์ติดตั้งใช้ `pacman`
 - ส่งเฟรมออกเป็นฟอร์แมต **BGR** ผ่าน pyvirtualcam
 - โปรเจกต์อยู่บนไดรฟ์ภายนอก; git repo (public): https://github.com/Futsu-coder/effect_cam (branch `main`, ชื่อโฟลเดอร์ในเครื่องยังเป็น `web_cam`)
@@ -176,7 +180,7 @@
 - ☐ Linux: `setup_vcam.sh` รองรับ Ubuntu (`apt`) เพิ่มจาก Arch (`pacman`)
 - ✅ `README.md` แยก OS (2026-12-19 ใช้ `uv venv` + `uv pip` แทน `uv run` เพราะยังไม่มี pyproject): ติดตั้ง uv → `uv run app.py` → ตั้งกล้อง (Linux: `setup_vcam.sh` / Win-Mac: เปิด OBS Virtual Camera หรือแชร์หน้าต่าง) → วิธีถ่ายพื้นหลังและท่าวาร์ป
 - ☐ ทดสอบบนเครื่องนี้ (Linux) ใน Chrome + Zen
-- ☐ ขอให้เพื่อนร่วมงาน Windows 1 คน และ Mac 1 คน ลองตาม README (Claude ทดสอบ Windows/Mac เองไม่ได้)
+- 🔄 ขอให้เพื่อนร่วมงาน Windows 1 คน และ Mac 1 คน ลองตาม README (2026-12-19: ผู้พัฒนาลอง Windows 11 เองแล้ว ใช้ใน Meet ได้ ดู 6.4; Mac ยังไม่ได้)
 - ☐ ส่งโค้ด (zip หรือ git repo) และเก็บ feedback: ชอบไหม, ติดตรงไหน, อยากได้เอฟเฟกต์อะไร
 
 **เสร็จเมื่อ:** มีคนลองใช้ในประชุมจริงได้อย่างน้อย OS ละ 1 คน และได้ feedback มาตัดสินใจว่าจะทำต่อไหม
@@ -300,7 +304,7 @@
 
 | แอป | Linux | Windows | macOS |
 |---|---|---|---|
-| Google Meet บน Chrome | ✅ ใช้ได้ | ☐ | ☐ |
+| Google Meet บน Chrome | ✅ ใช้ได้ | ✅ เห็นภาพ (2026-12-19, ผ่าน OBS Virtual Camera) ยังไม่ได้ยืนยันวาร์ป | ☐ |
 | Google Meet บน Firefox / Zen | ✅ ใช้ได้ (2026-12-19) webcam สร้าง node ให้เองแล้ว | ☐ | ☐ |
 | Google Meet บน Edge / Safari | ☐ | ☐ | ☐ |
 | MS Teams (เว็บ + แอป) | ☐ | ☐ | ☐ |
@@ -341,6 +345,10 @@
 | 2026-12-19 | Linux (เครื่องผู้พัฒนา) | ขั้น 3 กับโปรแกรมประชุมจริง (Zen / Discord) | ✅ ผู้ใช้ยืนยันว่าใช้ได้ปกติ | |
 | 2026-12-19 | Linux (เครื่องผู้พัฒนา) | หลังแยกโฟลเดอร์: `linux/run.py` + สคริปต์จำลองโปรแกรมประชุม, `core/bench.py --headless 20`, `linux/service.py` | ✅ สลับรอ/ใช้งานถูก (เปิด `/dev/video0` ตอนมีคนอ่าน ปิดหลังเลิก), กันเปิดซ้ำได้, service เปิดได้ | bench ได้ 7.5 fps เท่าเดิม (ห้องมืด) |
 | 2026-12-19 | Linux (เครื่องผู้พัฒนา) | หลังแยกโฟลเดอร์ กับโปรแกรมประชุมจริง | ✅ Zen, Chrome, Discord ใช้ได้ (ผู้ใช้ยืนยัน) | Discord ตอนแรกเห็นแค่ "Default" เพราะ Chrome ยังไม่อนุญาตกล้องให้ discord.com (Discord ในเครื่องนี้คือ Chrome `--app` ผ่าน `omarchy-launch-webapp`) อนุญาตที่ `chrome://settings/content/siteDetails?site=https://discord.com` แล้วเห็น Warp Cam |
+| 2026-12-19 | Windows 11 (เครื่องผู้พัฒนา, OBS 33.0.3) | ติดตั้งตาม README (`uv venv -p 3.12` + `uv pip install -r requirements.txt`) | ✅ ติดตั้งได้ 30 แพ็กเกจ, import ผ่าน, โหลดโมเดลได้ | ได้ opencv 4.11 (ไม่ใช่ 5.1 แบบ Linux) เพราะ mediapipe ดึง opencv-contrib 4.11 มาด้วย |
+| 2026-12-19 | Windows 11 | กล้องจริง (MSMF) + เปิด OBS Virtual Camera ด้วย pyvirtualcam | ✅ กล้อง #0 1280x720 ~31 fps, ส่ง BGR เข้า OBS ได้ตรง | |
+| 2026-12-19 | Windows 11 | `core/bench.py --headless 15 --auto-warp` (ห้องสว่าง) | S1 28.2 fps ✅, S3 warp p95 31ms ✅, S2 gap p95 63ms / max 375ms ❌ (ยังเชื่อไม่ได้) | ตัวเลขเวลาหยาบเพราะ `time.monotonic()` บน Windows ~16ms ต้องวัดซ้ำ 60 วิ หลังเปลี่ยนเป็น `perf_counter` |
+| 2026-12-19 | Windows 11 | Google Meet เลือก OBS Virtual Camera | ✅ เห็นภาพจาก webcam (ผู้ใช้ยืนยัน) | รอบแรกเห็นโลโก้ OBS: webcam เปิดตอนกล้องเสมือนยังไม่ว่าง แล้วไม่ลองใหม่ → แก้ให้ลองใหม่ทุก 3 วิ (`core/gui.py`); ยังไม่ได้ยืนยันวาร์ปใน Meet |
 
 ## 7. คำถามที่ยังเปิดอยู่
 - ~~จะพึ่ง OBS ไหม~~ → 2026-12-18 ตัดสินใจไม่พึ่ง OBS → **2026-12-19 เปลี่ยนเป็น: ใช้ OBS เป็นตัวกลางไปก่อนบน Windows/Mac** (Mac ไม่มีทางทำกล้องเสมือนฟรีเอง ส่วน Windows ต้องเขียน C++) ยังเปิดอยู่: ตอนแจกจริงจะเขียนกล้องเสมือนเองบน Windows ไหม

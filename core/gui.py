@@ -36,6 +36,7 @@ from effects.warp import Warp  # noqa: E402
 APP_ID = "warp-cam"
 ICON = wc.ROOT / "assets" / "icon.png"
 IDLE_GRACE_SEC = 3.0   # ไม่มีโปรแกรมประชุมใช้ Warp Cam นานเท่านี้ -> ปล่อยกล้องจริงคืน
+VCAM_RETRY_SEC = 3.0   # เปิดกล้องเสมือนไม่ได้ -> ลองใหม่ทุกเท่านี้
 SIZE = (1280, 720)
 PREVIEW_W = 960
 
@@ -101,18 +102,30 @@ class Worker(QObject):
             st["bg_time"] = wc.BG_FILE.stat().st_mtime
 
         vcam = None
-        try:
-            vcam = self.backend.open_vcam(SIZE)
+        next_vcam_try = 0.0
+
+        def try_vcam() -> None:
+            """เปิดกล้องเสมือน ถ้าไม่ได้ จะลองใหม่ทุก VCAM_RETRY_SEC (เช่น OBS จองไว้อยู่ หรือเพิ่งติดตั้ง OBS)"""
+            nonlocal vcam, next_vcam_try, pw_checked
+            next_vcam_try = time.monotonic() + VCAM_RETRY_SEC
+            try:
+                vcam = self.backend.open_vcam(SIZE)
+            except VcamError as e:
+                st["vcam"] = str(e)
+                return
+            if isinstance(st["vcam"], str):
+                self.message.emit(f"เชื่อมกล้องเสมือน {self.backend.vcam_name} ได้แล้ว")
             st["vcam"] = True
-        except VcamError as e:
-            st["vcam"] = str(e)
+            pw_checked = False
+
+        pw_checked = False
+        try_vcam()
         watcher = self.backend.make_watcher()   # None = OS นี้ตรวจไม่ได้ว่าใครใช้ -> เปิดกล้องจริงตลอด
 
         fps = wc.FpsMeter()
         next_try = 0.0
         last_status = 0.0
         last_bg_mtime = st["bg_time"]
-        pw_checked = False
         last_consumer = 0.0
         idle_img = wc.placeholder(SIZE, f"ready - pick {self.backend.vcam_name} in your meeting app")
         busy_img = wc.placeholder(SIZE, "real camera is busy in another app")
@@ -132,6 +145,8 @@ class Worker(QObject):
         # ไม่มีกล้องเสมือน (vcam None) หรือ OS ตรวจไม่ได้ (watcher None) = เปิดกล้องจริงตลอด
         while self.running:
             now = time.monotonic()
+            if vcam is None and now >= next_vcam_try:
+                try_vcam()
             users = watcher.users if watcher is not None else None
             if users:
                 last_consumer = now
