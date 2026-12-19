@@ -180,7 +180,7 @@
 - ☐ Linux: `setup_vcam.sh` รองรับ Ubuntu (`apt`) เพิ่มจาก Arch (`pacman`)
 - ✅ `README.md` แยก OS (2026-12-19 ใช้ `uv venv` + `uv pip` แทน `uv run` เพราะยังไม่มี pyproject): ติดตั้ง uv → `uv run app.py` → ตั้งกล้อง (Linux: `setup_vcam.sh` / Win-Mac: เปิด OBS Virtual Camera หรือแชร์หน้าต่าง) → วิธีถ่ายพื้นหลังและท่าวาร์ป
 - ☐ ทดสอบบนเครื่องนี้ (Linux) ใน Chrome + Zen
-- 🔄 ขอให้เพื่อนร่วมงาน Windows 1 คน และ Mac 1 คน ลองตาม README (2026-12-19: ผู้พัฒนาลอง Windows 11 เองแล้ว ใช้ใน Meet ได้ ดู 6.4; Mac ยังไม่ได้)
+- 🔄 ขอให้เพื่อนร่วมงาน Windows 1 คน และ Mac 1 คน ลองตาม README (2026-12-19: ผู้พัฒนาลอง Windows 11 เองแล้ว ใช้ใน Meet ได้และวาร์ปได้ ดู 6.4; Mac ยังไม่ได้)
 - ☐ ส่งโค้ด (zip หรือ git repo) และเก็บ feedback: ชอบไหม, ติดตรงไหน, อยากได้เอฟเฟกต์อะไร
 
 **เสร็จเมื่อ:** มีคนลองใช้ในประชุมจริงได้อย่างน้อย OS ละ 1 คน และได้ feedback มาตัดสินใจว่าจะทำต่อไหม
@@ -304,7 +304,7 @@
 
 | แอป | Linux | Windows | macOS |
 |---|---|---|---|
-| Google Meet บน Chrome | ✅ ใช้ได้ | ✅ เห็นภาพ (2026-12-19, ผ่าน OBS Virtual Camera) ยังไม่ได้ยืนยันวาร์ป | ☐ |
+| Google Meet บน Chrome | ✅ ใช้ได้ | ✅ ใช้ได้ + วาร์ปได้ (2026-12-19, ผ่าน OBS Virtual Camera) | ☐ |
 | Google Meet บน Firefox / Zen | ✅ ใช้ได้ (2026-12-19) webcam สร้าง node ให้เองแล้ว | ☐ | ☐ |
 | Google Meet บน Edge / Safari | ☐ | ☐ | ☐ |
 | MS Teams (เว็บ + แอป) | ☐ | ☐ | ☐ |
@@ -348,7 +348,7 @@
 | 2026-12-19 | Windows 11 (เครื่องผู้พัฒนา, OBS 33.0.3) | ติดตั้งตาม README (`uv venv -p 3.12` + `uv pip install -r requirements.txt`) | ✅ ติดตั้งได้ 30 แพ็กเกจ, import ผ่าน, โหลดโมเดลได้ | ได้ opencv 4.11 (ไม่ใช่ 5.1 แบบ Linux) เพราะ mediapipe ดึง opencv-contrib 4.11 มาด้วย |
 | 2026-12-19 | Windows 11 | กล้องจริง (MSMF) + เปิด OBS Virtual Camera ด้วย pyvirtualcam | ✅ กล้อง #0 1280x720 ~31 fps, ส่ง BGR เข้า OBS ได้ตรง | |
 | 2026-12-19 | Windows 11 | `core/bench.py --headless 15 --auto-warp` (ห้องสว่าง) | S1 28.2 fps ✅, S3 warp p95 31ms ✅, S2 gap p95 63ms / max 375ms ❌ (ยังเชื่อไม่ได้) | ตัวเลขเวลาหยาบเพราะ `time.monotonic()` บน Windows ~16ms ต้องวัดซ้ำ 60 วิ หลังเปลี่ยนเป็น `perf_counter` |
-| 2026-12-19 | Windows 11 | Google Meet เลือก OBS Virtual Camera | ✅ เห็นภาพจาก webcam (ผู้ใช้ยืนยัน) | รอบแรกเห็นโลโก้ OBS: webcam เปิดตอนกล้องเสมือนยังไม่ว่าง แล้วไม่ลองใหม่ → แก้ให้ลองใหม่ทุก 3 วิ (`core/gui.py`); ยังไม่ได้ยืนยันวาร์ปใน Meet |
+| 2026-12-19 | Windows 11 | Google Meet เลือก OBS Virtual Camera | ✅ เห็นภาพจาก webcam และวาร์ปได้ใน Meet (ผู้ใช้ยืนยัน) | รอบแรกเห็นโลโก้ OBS: webcam เปิดตอนกล้องเสมือนยังไม่ว่าง แล้วไม่ลองใหม่ → แก้ให้ลองใหม่ทุก 3 วิ (`core/gui.py`) |
 
 ## 7. คำถามที่ยังเปิดอยู่
 - ~~จะพึ่ง OBS ไหม~~ → 2026-12-18 ตัดสินใจไม่พึ่ง OBS → **2026-12-19 เปลี่ยนเป็น: ใช้ OBS เป็นตัวกลางไปก่อนบน Windows/Mac** (Mac ไม่มีทางทำกล้องเสมือนฟรีเอง ส่วน Windows ต้องเขียน C++) ยังเปิดอยู่: ตอนแจกจริงจะเขียนกล้องเสมือนเองบน Windows ไหม
