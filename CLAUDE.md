@@ -348,7 +348,7 @@
 | 2026-12-19 | Windows 11 (เครื่องผู้พัฒนา, OBS 33.0.3) | ติดตั้งตาม README (`uv venv -p 3.12` + `uv pip install -r requirements.txt`) | ✅ ติดตั้งได้ 30 แพ็กเกจ, import ผ่าน, โหลดโมเดลได้ | ได้ opencv 4.11 (ไม่ใช่ 5.1 แบบ Linux) เพราะ mediapipe ดึง opencv-contrib 4.11 มาด้วย |
 | 2026-12-19 | Windows 11 | กล้องจริง (MSMF) + เปิด OBS Virtual Camera ด้วย pyvirtualcam | ✅ กล้อง #0 1280x720 ~31 fps, ส่ง BGR เข้า OBS ได้ตรง | |
 | 2026-12-19 | Windows 11 | `core/bench.py --headless 15 --auto-warp` (ห้องสว่าง) | S1 28.2 fps ✅, S3 warp p95 31ms ✅, S2 gap p95 63ms / max 375ms ❌ (ยังเชื่อไม่ได้) | ตัวเลขเวลาหยาบเพราะ `time.monotonic()` บน Windows ~16ms ต้องวัดซ้ำ 60 วิ หลังเปลี่ยนเป็น `perf_counter` |
-| 2026-12-19 | Windows 11 | Google Meet เลือก OBS Virtual Camera | ✅ เห็นภาพจาก webcam และวาร์ปได้ใน Meet (ผู้ใช้ยืนยัน) | รอบแรกเห็นโลโก้ OBS: webcam เปิดตอนกล้องเสมือนยังไม่ว่าง แล้วไม่ลองใหม่ → แก้ให้ลองใหม่ทุก 3 วิ (`core/gui.py`) |
+| 2026-12-19 | Windows 11 | Google Meet เลือก OBS Virtual Camera | ✅ เห็นภาพจาก webcam และวาร์ปได้ใน Meet (ผู้ใช้ยืนยัน), หน้าต่าง webcam แสดง 28–31 fps ผู้ใช้ดูแล้วลื่น | รอบแรกเห็นโลโก้ OBS: webcam เปิดตอนกล้องเสมือนยังไม่ว่าง แล้วไม่ลองใหม่ → แก้ให้ลองใหม่ทุก 3 วิ (`core/gui.py`) |
 
 ## 7. คำถามที่ยังเปิดอยู่
 - ~~จะพึ่ง OBS ไหม~~ → 2026-12-18 ตัดสินใจไม่พึ่ง OBS → **2026-12-19 เปลี่ยนเป็น: ใช้ OBS เป็นตัวกลางไปก่อนบน Windows/Mac** (Mac ไม่มีทางทำกล้องเสมือนฟรีเอง ส่วน Windows ต้องเขียน C++) ยังเปิดอยู่: ตอนแจกจริงจะเขียนกล้องเสมือนเองบน Windows ไหม
